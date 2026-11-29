@@ -1,27 +1,35 @@
-
 (ns url-shortener.server
   (:require [ring.adapter.jetty :refer [run-jetty]]
             [clojure.string :as str]
-            [url-shortener.db :as db]))
+            [url-shortener.db :as db])
+  (:import [java.net URLDecoder]
+           [org.eclipse.jetty.http UriCompliance]
+           [org.eclipse.jetty.server HttpConnectionFactory]))
 
+;; Формирование HTTP-ответа
 (defn- make-response [status body]
   {:status status
    :headers {"Content-Type" "text/plain; charset=utf-8"}
    :body body})
 
-(defn- read-request-body [request]
-  (some-> (:body request) slurp str/trim))
+;; Декодирование URL из пути запроса
+(defn- decode-path-segment [value]
+  (try
+    (URLDecoder/decode value "UTF-8")
+    (catch IllegalArgumentException _
+      nil)))
 
+;; Проверка обычного URL
 (defn- valid-url? [url]
   (and (string? url)
        (not (str/blank? url))
        (or (str/starts-with? (str/lower-case url) "http://")
            (str/starts-with? (str/lower-case url) "https://"))))
 
+;; Генерация короткого URL
 (defn- generate-short-url []
   (loop []
-    (let [short-url
-          (subs (str (java.util.UUID/randomUUID)) 0 8)]
+    (let [short-url (subs (str (java.util.UUID/randomUUID)) 0 8)]
       (if (db/find-url short-url)
         (recur)
         short-url))))
@@ -61,45 +69,64 @@
 ;; Главный обработчик HTTP-запросов
 (defn app [request]
   (let [method (:request-method request)
-        uri (:uri request)
-        path (subs uri 1)
-        slash-index (.indexOf ^String path "/")
-        query (when-let [q (:query-string request)]
-                (str "?" q))]
+        uri (or (:uri request) "/")
+        path (if (str/starts-with? uri "/")
+               (subs uri 1)
+               uri)
+        slash-index (.indexOf ^String path "/")]
+
     (cond
 
       ;; POST /normal-url
-      (and (= method :post)
-           (not (str/blank? path)))
-      (if (= path "shorten")
-        (create-url (read-request-body request))
-        (create-url (str path query)))
+      (= method :post)
+      (if (and (not (str/blank? path))
+               (= slash-index -1))
+        (if-let [normal-url (decode-path-segment path)]
+          (create-url normal-url)
+          (make-response 400 "Ошибка"))
+        (make-response 400 "Ошибка"))
 
       ;; GET /short-url
-      (and (= method :get)
-           (not (str/blank? path))
-           (= slash-index -1))
-      (get-url path)
+      (= method :get)
+      (if (and (not (str/blank? path))
+               (= slash-index -1))
+        (get-url path)
+        (make-response 400 "Ошибка"))
 
-      ;; PUT /short-url /normal-url
-      (and (= method :put)
-           (not (str/blank? path)))
+      ;; PUT /short-url/normal-url
+      (= method :put)
       (if (pos? slash-index)
-        (edit-url
-          (subs path 0 slash-index)
-          (str (subs path (inc slash-index)) query))
-        (edit-url path (read-request-body request)))
+        (let [short-url (subs path 0 slash-index)
+              encoded-normal-url (subs path (inc slash-index))]
+          (if-let [normal-url (decode-path-segment encoded-normal-url)]
+            (edit-url short-url normal-url)
+            (make-response 400 "Ошибка")))
+        (make-response 400 "Ошибка"))
 
       ;; DELETE /short-url
-      (and (= method :delete)
-           (not (str/blank? path))
-           (= slash-index -1))
-      (remove-url path)
+      (= method :delete)
+      (if (and (not (str/blank? path))
+               (= slash-index -1))
+        (remove-url path)
+        (make-response 400 "Ошибка"))
 
       :else
       (make-response 404 "Ошибка"))))
 
+;; Настройка Jetty для обработки URL с закодированными слешами
+(defn- configure-uri-compliance [server]
+  (doseq [connector (.getConnectors server)]
+    (when-let [http-factory
+               (.getConnectionFactory connector HttpConnectionFactory)]
+      (.setUriCompliance
+        (.getHttpConfiguration http-factory)
+        (UriCompliance/from "RFC3986,AMBIGUOUS_PATH_SEPARATOR")))))
+
+;; Запуск сервера
 (defn start-server [port]
   (db/init-db!)
   (println (str "URL Shortener server started on port " port))
-  (run-jetty app {:port port :join? true}))
+  (run-jetty app
+             {:port port
+              :join? true
+              :configurator configure-uri-compliance}))
