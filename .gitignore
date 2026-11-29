@@ -1,0 +1,9 @@
+target/
+url_shortener.db
+url_shortener.db-shm
+url_shortener.db-wal
+.cpcache/
+.lein-failures
+.nrepl-port
+.lein-repl-history
+.idea/
